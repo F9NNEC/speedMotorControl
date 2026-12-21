@@ -7,27 +7,50 @@ Preferences prefs;
 
 #define RPWM 25
 #define LPWM 26
-#define ENC_A 32
-#define ENC_B 33
+const int PWM_FREQ = 20000;
+const int PWM_RES  = 8;
 
-const float TICKS_PER_REV = 374.0;
+#define ENC1_A 32
+#define ENC1_B 33
+const float TICKS_PER_REV_1 = 374.0;
+const float ENC1_SIGN = 1.0;   // -1.0
 
-volatile long encoderTicks = 0;
-long lastTicks = 0;
-float measuredRPM = 0.0;
+#define ENC2_OPT 27
+const int JUMLAH_CELAH_2 = 20;
+const unsigned long MIN_PULSA_US = 3000;   // filter noise (maks ~1000 RPM)
 
+const float DEADZONE_PWM = 30.0;
+const float DEADBAND_ERR = 2.0;
+
+// true
+#define FORCE_CALIBRATION false
+
+//VARIABEL ENCODER
+volatile long ticks1 = 0;
+long lastTicks1 = 0;
+float rpmEnc1 = 0.0;
+
+volatile unsigned long waktuTerakhir2 = 0;
+volatile unsigned long periode2 = 0;
+float rpmEnc2 = 0.0;
+
+//PID
 float setpointRPM = 100.0;
 float Kp = 1.20;
 float Ki = 1.50;
 float Kd = 0.02;
 
 float integral = 0.0;
-float lastError = 0.0;
+float lastRpmPID = 0.0;
+float dFilt = 0.0;
 float pwmOut = 0.0;
 bool isRunning = false;
 
 bool needSave = false;
 unsigned long lastEditTime = 0;
+
+bool savedShown = false;
+unsigned long savedTime = 0;
 
 int activeParam = 0;
 float stepVal = 1.0;
@@ -35,15 +58,47 @@ float stepVal = 1.0;
 const int GX = 32, GY = 35, GW = 265, GH = 190;
 const float MAX_RPM = 250.0;
 int graphX = 0;
-int lastSetY = GY + (GH / 2);
-int lastRpmY = GY + (GH / 2);
+int lastSetY  = GY + (GH / 2);
+int lastRpm1Y = GY + (GH / 2);
+int lastRpm2Y = GY + (GH / 2);
 
 unsigned long prevLoopTime = 0;
 const unsigned long SAMPLE_MS = 50;
+unsigned long lastReadout = 0;
+const unsigned long READOUT_MS = 200;
 
-void IRAM_ATTR onEncoderPulse() {
-  if (digitalRead(ENC_B) == HIGH) encoderTicks++;
-  else encoderTicks--;
+void drawLayout();
+void drawParamBoxes();
+void drawStepBoxes();
+void drawRunButton();
+void updateReadout();
+void updatePlot();
+void checkTouchInput();
+
+void IRAM_ATTR onEncoder1Pulse() {
+  if (digitalRead(ENC1_B) == HIGH) ticks1++;
+  else ticks1--;
+}
+
+void IRAM_ATTR onEncoder2Pulse() {
+  unsigned long sekarang = micros();
+  unsigned long selisih = sekarang - waktuTerakhir2;
+  if (selisih < MIN_PULSA_US) return;
+  periode2 = selisih;
+  waktuTerakhir2 = sekarang;
+}
+
+float bacaRPMOptik() {
+  noInterrupts();
+  unsigned long p = periode2;
+  unsigned long umur = micros() - waktuTerakhir2;
+  interrupts();
+
+  if (p == 0 || umur > 500000UL) return 0.0;
+  unsigned long pakai = (umur > p) ? umur : p;
+  float rpm = 60000000.0f / ((float)pakai * JUMLAH_CELAH_2);
+
+  return (rpmEnc1 >= 0) ? rpm : -rpm;
 }
 
 void writeMotor(int pwm) {
@@ -73,10 +128,32 @@ void saveSettings() {
   tft.setTextColor(TFT_GREEN, TFT_BLACK);
   tft.setCursor(435, 12);
   tft.print("SAVED");
+  savedShown = true;
+  savedTime = millis();
 }
 
-void runTouchCalibration() {
+// ===================== KALIBRASI TOUCH (DISIMPAN) =====================
+bool loadTouchCalibration(uint16_t *calData) {
+  prefs.begin("pid-motor", true);
+  size_t n = prefs.getBytes("cal", calData, 5 * sizeof(uint16_t));
+  prefs.end();
+  return (n == 5 * sizeof(uint16_t));
+}
+
+void saveTouchCalibration(uint16_t *calData) {
+  prefs.begin("pid-motor", false);
+  prefs.putBytes("cal", calData, 5 * sizeof(uint16_t));
+  prefs.end();
+}
+
+void setupTouch() {
   uint16_t calData[5];
+
+  if (!FORCE_CALIBRATION && loadTouchCalibration(calData)) {
+    tft.setTouch(calData);
+    return;
+  }
+
   tft.fillScreen(TFT_BLACK);
   tft.setCursor(20, 110);
   tft.setTextSize(2);
@@ -84,6 +161,7 @@ void runTouchCalibration() {
   tft.println("Sentuh panah di 4 sudut...");
   tft.calibrateTouch(calData, TFT_MAGENTA, TFT_BLACK, 15);
   tft.setTouch(calData);
+  saveTouchCalibration(calData);
 }
 
 void setup() {
@@ -91,64 +169,108 @@ void setup() {
 
   loadSettings();
 
-  ledcAttach(RPWM, 1000, 8);
-  ledcAttach(LPWM, 1000, 8);
+  ledcAttach(RPWM, PWM_FREQ, PWM_RES);
+  ledcAttach(LPWM, PWM_FREQ, PWM_RES);
   writeMotor(0);
 
-  pinMode(ENC_A, INPUT_PULLUP);
-  pinMode(ENC_B, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(ENC_A), onEncoderPulse, RISING);
+  pinMode(ENC1_A, INPUT_PULLUP);
+  pinMode(ENC1_B, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC1_A), onEncoder1Pulse, RISING);
+
+  pinMode(ENC2_OPT, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC2_OPT), onEncoder2Pulse, RISING);
 
   tft.init();
   tft.setRotation(1);
-  runTouchCalibration();
+  setupTouch();
 
   drawLayout();
   drawParamBoxes();
   drawStepBoxes();
   drawRunButton();
+
+  prevLoopTime = millis();
+  lastReadout = millis();
 }
 
 void loop() {
   checkTouchInput();
 
-  if (needSave && (millis() - lastEditTime > 1000)) {
+  unsigned long now = millis();
+
+  if (needSave && (now - lastEditTime > 1000)) {
     saveSettings();
     needSave = false;
   }
 
-  unsigned long now = millis();
+  if (savedShown && (now - savedTime > 1500)) {
+    tft.fillRect(430, 8, 45, 15, TFT_BLACK);
+    savedShown = false;
+  }
+
   if (now - prevLoopTime >= SAMPLE_MS) {
     float dt = (now - prevLoopTime) / 1000.0;
     prevLoopTime = now;
 
     noInterrupts();
-    long ticks = encoderTicks;
+    long curTicks1 = ticks1;
     interrupts();
 
-    long diff = ticks - lastTicks;
-    lastTicks = ticks;
+    long diff1 = curTicks1 - lastTicks1;
+    lastTicks1 = curTicks1;
+    float rawRPM1 = ENC1_SIGN * (((float)diff1 / TICKS_PER_REV_1) / dt * 60.0);
+    rpmEnc1 = 0.5 * rpmEnc1 + 0.5 * rawRPM1;
 
-    float rawRPM = ((float)diff / TICKS_PER_REV) / dt * 60.0;
-    measuredRPM = 0.65 * measuredRPM + 0.35 * rawRPM;
+    float rawRPM2 = bacaRPMOptik();
+    rpmEnc2 = 0.75 * rpmEnc2 + 0.25 * rawRPM2;
 
     if (isRunning) {
-      float error = setpointRPM - measuredRPM;
-      integral = constrain(integral + (error * dt), -200.0, 200.0);
-      float derivative = (error - lastError) / dt;
-      lastError = error;
+      float error = setpointRPM - rpmEnc1;
 
-      pwmOut = constrain((Kp * error) + (Ki * integral) + (Kd * derivative), -255.0, 255.0);
+      // Derivative on measurement (tidak kena kick saat SP diubah) + filter
+      float dRaw = -(rpmEnc1 - lastRpmPID) / dt;
+      lastRpmPID = rpmEnc1;
+      dFilt = 0.7 * dFilt + 0.3 * dRaw;
+
+      float iLimit = (Ki > 0.0001) ? (255.0 / Ki) : 0.0;
+      float iNew = constrain(integral + error * dt, -iLimit, iLimit);
+
+      float out = (Kp * error) + (Ki * iNew) + (Kd * dFilt);
+
+      if (out < 255.0 && out > -255.0) integral = iNew;
+
+      if (DEADZONE_PWM > 0 && fabs(error) > DEADBAND_ERR) {
+        out += (out >= 0) ? DEADZONE_PWM : -DEADZONE_PWM;
+      }
+
+      pwmOut = constrain(out, -255.0, 255.0);
+      static unsigned long runawayStart = 0;
+      bool salahArah = (pwmOut >= 255 && rpmEnc1 < -20) || (pwmOut <= -255 && rpmEnc1 > 20);
+      if (salahArah) {
+        if (runawayStart == 0) runawayStart = now;
+        if (now - runawayStart > 2000) {
+          isRunning = false;
+          drawRunButton();
+          runawayStart = 0;
+        }
+      } else {
+        runawayStart = 0;
+      }
       writeMotor((int)pwmOut);
     } else {
       integral = 0;
-      lastError = 0;
+      dFilt = 0;
+      lastRpmPID = rpmEnc1;
       pwmOut = 0;
       writeMotor(0);
     }
 
-    updateReadout();
     updatePlot();
+
+    if (now - lastReadout >= READOUT_MS) {
+      lastReadout = now;
+      updateReadout();
+    }
   }
 }
 
@@ -160,16 +282,19 @@ void updatePlot() {
   int midY = GY + (GH / 2);
   tft.drawPixel(x, midY, TFT_DARKGREY);
 
-  int setY = midY - (int)((constrain(setpointRPM, -MAX_RPM, MAX_RPM) / MAX_RPM) * ((GH / 2) - 4));
-  int rpmY = midY - (int)((constrain(measuredRPM, -MAX_RPM, MAX_RPM) / MAX_RPM) * ((GH / 2) - 4));
+  int setY  = midY - (int)((constrain(setpointRPM, -MAX_RPM, MAX_RPM) / MAX_RPM) * ((GH / 2) - 4));
+  int rpm1Y = midY - (int)((constrain(rpmEnc1, -MAX_RPM, MAX_RPM) / MAX_RPM) * ((GH / 2) - 4));
+  int rpm2Y = midY - (int)((constrain(rpmEnc2, -MAX_RPM, MAX_RPM) / MAX_RPM) * ((GH / 2) - 4));
 
   if (graphX > 0) {
-    tft.drawLine(x - 2, lastSetY, x, setY, TFT_YELLOW);
-    tft.drawLine(x - 2, lastRpmY, x, rpmY, TFT_GREEN);
+    tft.drawLine(x - 2, lastSetY,  x, setY,  TFT_YELLOW);
+    tft.drawLine(x - 2, lastRpm1Y, x, rpm1Y, TFT_GREEN);
+    tft.drawLine(x - 2, lastRpm2Y, x, rpm2Y, TFT_MAGENTA);
   }
 
   lastSetY = setY;
-  lastRpmY = rpmY;
+  lastRpm1Y = rpm1Y;
+  lastRpm2Y = rpm2Y;
   graphX = (graphX + 2 >= GW - 3) ? 0 : graphX + 2;
 }
 
@@ -178,15 +303,15 @@ void drawLayout() {
   tft.setTextSize(2);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
   tft.setCursor(10, 8);
-  tft.print("PID SPEED CONTROL");
+  tft.print("DUAL ENCODER PID");
 
   tft.setTextSize(1);
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.setCursor(215, 8);
-  tft.print("-- SETPOINT");
+  tft.setCursor(215, 4);  tft.print("-- SETPOINT");
   tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(215, 20);
-  tft.print("-- ACTUAL");
+  tft.setCursor(215, 14); tft.print("-- ENC1 (BLKG)");
+  tft.setTextColor(TFT_MAGENTA, TFT_BLACK);
+  tft.setCursor(215, 24); tft.print("-- ENC2 (OPTK)");
 
   tft.drawRect(GX, GY, GW, GH, TFT_WHITE);
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
@@ -195,8 +320,12 @@ void drawLayout() {
   tft.setCursor(2, GY + GH - 8); tft.print("-250");
 
   tft.drawRect(10, 235, 180, 75, TFT_DARKGREY);
-  tft.setCursor(18, 242); tft.print("ACTUAL RPM :");
-  tft.setCursor(18, 278); tft.print("PWM OUTPUT :");
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setCursor(14, 244); tft.print("ENC1 (BLKG):");
+  tft.setTextColor(TFT_MAGENTA, TFT_BLACK);
+  tft.setCursor(14, 268); tft.print("ENC2 (OPTK):");
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.setCursor(14, 291); tft.print("PWM OUTPUT :");
 
   tft.setTextSize(2);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -244,7 +373,7 @@ void drawStepBoxes() {
 
   for (int i = 0; i < 3; i++) {
     int x = 310 + (i * 56);
-    bool sel = (abs(stepVal - steps[i]) < 0.001);
+    bool sel = (fabs(stepVal - steps[i]) < 0.001);
     uint16_t bg = sel ? TFT_ORANGE : TFT_DARKGREY;
     uint16_t fg = sel ? TFT_BLACK : TFT_WHITE;
 
@@ -267,19 +396,26 @@ void drawRunButton() {
 }
 
 void updateReadout() {
-  tft.fillRect(18, 254, 165, 20, TFT_BLACK);
   tft.setTextSize(2);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(18, 254);
-  tft.print(measuredRPM, 1);
 
-  tft.fillRect(18, 290, 165, 15, TFT_BLACK);
+  tft.fillRect(110, 239, 76, 20, TFT_BLACK);
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setCursor(112, 240);
+  tft.print(rpmEnc1, 1);
+
+  tft.fillRect(110, 263, 76, 20, TFT_BLACK);
+  tft.setTextColor(TFT_MAGENTA, TFT_BLACK);
+  tft.setCursor(112, 264);
+  tft.print(rpmEnc2, 1);
+
   tft.setTextSize(1);
+  tft.fillRect(110, 289, 76, 15, TFT_BLACK);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setCursor(18, 290);
+  tft.setCursor(112, 291);
   tft.print((int)pwmOut); tft.print(" / 255");
 }
 
+// ===================== TOUCH =====================
 void checkTouchInput() {
   uint16_t tx = 0, ty = 0;
   static unsigned long lastTouch = 0;
@@ -288,6 +424,7 @@ void checkTouchInput() {
     if (millis() - lastTouch < 180) return;
     lastTouch = millis();
 
+    // Tombol START / STOP
     if (tx >= 198 && tx <= 297 && ty >= 235 && ty <= 310) {
       isRunning = !isRunning;
       drawRunButton();
@@ -295,6 +432,7 @@ void checkTouchInput() {
     }
 
     if (tx >= 310 && tx <= 475) {
+      // Pilih parameter
       for (int i = 0; i < 4; i++) {
         int yTop = 35 + (i * 42);
         if (ty >= yTop && ty <= yTop + 36) {
@@ -304,6 +442,7 @@ void checkTouchInput() {
         }
       }
 
+      // Pilih step
       if (ty >= 210 && ty <= 245) {
         if (tx < 365) stepVal = 0.05;
         else if (tx < 420) stepVal = 0.5;
@@ -312,18 +451,18 @@ void checkTouchInput() {
         return;
       }
 
+      // Tombol - dan +
       if (ty >= 255 && ty <= 310) {
         float d = (tx < 392) ? -stepVal : stepVal;
         if (activeParam == 0) setpointRPM = constrain(setpointRPM + d, -MAX_RPM, MAX_RPM);
         else if (activeParam == 1) Kp = max(0.0f, Kp + d);
         else if (activeParam == 2) Ki = max(0.0f, Ki + d);
         else if (activeParam == 3) Kd = max(0.0f, Kd + d);
-
         drawParamBoxes();
-
         needSave = true;
         lastEditTime = millis();
         tft.fillRect(430, 8, 45, 15, TFT_BLACK);
+        savedShown = false;
         return;
       }
     }
