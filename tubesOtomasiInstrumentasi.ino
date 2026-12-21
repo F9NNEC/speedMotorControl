@@ -1,9 +1,29 @@
 #include <TFT_eSPI.h>
 #include <SPI.h>
 #include <Preferences.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmath>
 
 TFT_eSPI tft = TFT_eSPI();
 Preferences prefs;
+
+const char* AP_SSID = "PID-Motor";
+const char* AP_PASS = "pid12345";
+const uint16_t UDP_PORT = 5000;
+
+const bool KIRIM_RPM_OPTIK = true;
+
+WiFiUDP udp;
+IPAddress laptopIP;
+uint16_t laptopPort = 0;
+bool laptopKnown = false;
+
+char rxBuf[64];
+uint8_t rxLen = 0;
 
 #define RPWM 25
 #define LPWM 26
@@ -12,29 +32,35 @@ const int PWM_RES  = 8;
 
 #define ENC1_A 32
 #define ENC1_B 33
-const float TICKS_PER_REV_1 = 374.0;
-const float ENC1_SIGN = 1.0;   // -1.0
+const float TICKS_PER_REV_1 = 220.0;
+const float ENC1_SIGN = 1.0;
 
 #define ENC2_OPT 27
-const int JUMLAH_CELAH_2 = 20;
-const unsigned long MIN_PULSA_US = 3000;   // filter noise (maks ~1000 RPM)
+const int   JUMLAH_CELAH_2  = 40;
+const unsigned long MIN_PULSA_US   = 3000;
+const unsigned long TIMEOUT_OPT_US = 500000UL;
+const unsigned long FILTER_DIV = 2;
+
+// Buffer timestamp
+const int BUF_OPT = JUMLAH_CELAH_2 + 1;
+volatile unsigned long tsBuf[BUF_OPT];
+volatile int tsIdx = 0;
+volatile int tsCount = 0;
+volatile unsigned long waktuTerakhir2 = 0;
+volatile unsigned long lastPeriod2 = 0;
+volatile unsigned long pulsaTotal2 = 0;   // untuk debug
 
 const float DEADZONE_PWM = 30.0;
 const float DEADBAND_ERR = 2.0;
 
-// true
 #define FORCE_CALIBRATION false
+#define DEBUG_SERIAL false   // true = cetak ticks1 & pulsa2 ke Serial tiap 0.5 detik
 
-//VARIABEL ENCODER
 volatile long ticks1 = 0;
 long lastTicks1 = 0;
 float rpmEnc1 = 0.0;
-
-volatile unsigned long waktuTerakhir2 = 0;
-volatile unsigned long periode2 = 0;
 float rpmEnc2 = 0.0;
 
-//PID
 float setpointRPM = 100.0;
 float Kp = 1.20;
 float Ki = 1.50;
@@ -81,24 +107,48 @@ void IRAM_ATTR onEncoder1Pulse() {
 }
 
 void IRAM_ATTR onEncoder2Pulse() {
-  unsigned long sekarang = micros();
-  unsigned long selisih = sekarang - waktuTerakhir2;
-  if (selisih < MIN_PULSA_US) return;
-  periode2 = selisih;
-  waktuTerakhir2 = sekarang;
+  unsigned long now = micros();
+  unsigned long selisih = now - waktuTerakhir2;
+
+  if (selisih > TIMEOUT_OPT_US) {
+    tsCount = 0;
+    lastPeriod2 = 0;
+  } else {
+    if (selisih < MIN_PULSA_US) return;                                  // noise cepat
+    if (lastPeriod2 > 0 && selisih < (lastPeriod2 / FILTER_DIV)) return; // pulsa palsu
+    lastPeriod2 = selisih;
+  }
+
+  tsBuf[tsIdx] = now;
+  tsIdx = (tsIdx + 1) % BUF_OPT;
+  if (tsCount < BUF_OPT) tsCount++;
+  waktuTerakhir2 = now;
+  pulsaTotal2++;
 }
 
+// RPM optik
 float bacaRPMOptik() {
   noInterrupts();
-  unsigned long p = periode2;
-  unsigned long umur = micros() - waktuTerakhir2;
+  int cnt = tsCount;
+  int idx = tsIdx;
+  unsigned long newest = tsBuf[(idx - 1 + BUF_OPT) % BUF_OPT];
+  unsigned long oldest = tsBuf[(idx - cnt + BUF_OPT) % BUF_OPT];
   interrupts();
 
-  if (p == 0 || umur > 500000UL) return 0.0;
-  unsigned long pakai = (umur > p) ? umur : p;
-  float rpm = 60000000.0f / ((float)pakai * JUMLAH_CELAH_2);
+  unsigned long now = micros();
+  unsigned long umur = now - newest;
+  if (cnt < 2 || umur > TIMEOUT_OPT_US) return 0.0;
 
-  return (rpmEnc1 >= 0) ? rpm : -rpm;
+  int periods = cnt - 1;
+  unsigned long span = newest - oldest;
+  if (span == 0) return 0.0;
+
+  unsigned long avg = span / periods;
+  if (umur > avg) span = now - oldest;
+
+  float rpm = 60000000.0f * periods / ((float)span * JUMLAH_CELAH_2);
+
+  return (rpmEnc1 < -3.0) ? -rpm : rpm;
 }
 
 void writeMotor(int pwm) {
@@ -132,7 +182,147 @@ void saveSettings() {
   savedTime = millis();
 }
 
-// ===================== KALIBRASI TOUCH (DISIMPAN) =====================
+// KOMUNIKASI UDP
+void sendLine(const char* fmt, ...) {
+  if (!laptopKnown) return;
+
+  char buf[128];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+
+  udp.beginPacket(laptopIP, laptopPort);
+  udp.write((const uint8_t*)buf, strlen(buf));
+  udp.endPacket();
+}
+
+void sendParams() {
+  sendLine("P,%.1f,%.3f,%.3f,%.4f\n", setpointRPM, Kp, Ki, Kd);
+}
+
+void sendStatus() {
+  sendLine("S,%d\n", isRunning ? 1 : 0);
+}
+
+void sendTelemetry() {
+  unsigned long t = millis();
+  sendLine("D,%lu,%.1f,%.1f,%d\n", t, setpointRPM, rpmEnc1, (int)pwmOut);
+  if (KIRIM_RPM_OPTIK) {
+    sendLine("O,%lu,%.1f\n", t, rpmEnc2);   // O,ms,RPM_optik
+  }
+}
+
+bool parseFloatStrict(const char* s, float &out) {
+  char* end = nullptr;
+  out = strtof(s, &end);
+  return (end != s) && (*end == '\0') && std::isfinite(out);
+}
+
+void resetPID() {
+  integral = 0.0f;
+  dFilt = 0.0f;
+  lastRpmPID = rpmEnc1;
+}
+
+void handleCommand(char* line) {
+  float value = 0.0f;
+  bool hasValue = false;
+
+  char* comma = strchr(line, ',');
+  if (comma) {
+    *comma = '\0';
+    hasValue = parseFloatStrict(comma + 1, value);
+    if (!hasValue) {
+      sendLine("# ERR nilai bukan angka\n");
+      return;
+    }
+  }
+
+  bool changed = false;
+
+  if      (!strcmp(line, "SP") && hasValue) { setpointRPM = constrain(value, -MAX_RPM, MAX_RPM); changed = true; }
+  else if (!strcmp(line, "KP") && hasValue) { Kp = max(0.0f, value); changed = true; }
+  else if (!strcmp(line, "KI") && hasValue) { Ki = max(0.0f, value); changed = true; }
+  else if (!strcmp(line, "KD") && hasValue) { Kd = max(0.0f, value); changed = true; }
+  else if (!strcmp(line, "RUN") && !hasValue) {
+    resetPID();
+    isRunning = true;
+    drawRunButton();
+    sendStatus();
+  }
+  else if (!strcmp(line, "STOP") && !hasValue) {
+    isRunning = false;
+    resetPID();
+    pwmOut = 0.0f;
+    writeMotor(0);
+    drawRunButton();
+    sendStatus();
+  }
+  else if (!strcmp(line, "GET") && !hasValue) {
+    sendParams();
+    sendStatus();
+  }
+  else if (!strcmp(line, "SAVE") && !hasValue) {
+    saveSettings();
+    needSave = false;
+    sendParams();
+    sendStatus();
+  }
+  else {
+    sendLine("# ERR perintah tidak dikenal\n");
+    return;
+  }
+
+  if (changed) {
+    drawParamBoxes();
+    needSave = true;
+    lastEditTime = millis();
+    tft.fillRect(430, 8, 45, 15, TFT_BLACK);
+    savedShown = false;
+    sendParams();
+  }
+}
+
+void handleUDP() {
+  int packetSize = udp.parsePacket();
+  if (packetSize <= 0) return;
+
+  IPAddress senderIP = udp.remoteIP();
+  uint16_t senderPort = udp.remotePort();
+
+  bool newLaptop = !laptopKnown || senderIP != laptopIP || senderPort != laptopPort;
+  laptopIP = senderIP;
+  laptopPort = senderPort;
+  laptopKnown = true;
+
+  if (newLaptop) {
+    Serial.print("# Laptop terdeteksi: ");
+    Serial.print(laptopIP);
+    Serial.print(":");
+    Serial.println(laptopPort);
+    sendParams();
+    sendStatus();
+  }
+
+  while (udp.available()) {
+    char c = (char)udp.read();
+
+    if (c == '\r') continue;
+
+    if (c == '\n') {
+      rxBuf[rxLen] = '\0';
+      if (rxLen > 0) handleCommand(rxBuf);
+      rxLen = 0;
+    } else if (rxLen < sizeof(rxBuf) - 1) {
+      rxBuf[rxLen++] = c;
+    } else {
+      rxLen = 0;  // buang perintah yang terlalu panjang
+    }
+  }
+}
+
+// KALIBRASI TOUCH (DISIMPAN)
 bool loadTouchCalibration(uint16_t *calData) {
   prefs.begin("pid-motor", true);
   size_t n = prefs.getBytes("cal", calData, 5 * sizeof(uint16_t));
@@ -167,6 +357,20 @@ void setupTouch() {
 void setup() {
   Serial.begin(115200);
 
+  WiFi.mode(WIFI_AP);
+  bool apStarted = WiFi.softAP(AP_SSID, AP_PASS);
+  if (apStarted) {
+    udp.begin(UDP_PORT);
+    Serial.print("# AP aktif: ");
+    Serial.print(AP_SSID);
+    Serial.print("  IP: ");
+    Serial.print(WiFi.softAPIP());
+    Serial.print("  UDP port: ");
+    Serial.println(UDP_PORT);
+  } else {
+    Serial.println("# ERROR: hotspot Wi-Fi gagal dibuat");
+  }
+
   loadSettings();
 
   ledcAttach(RPWM, PWM_FREQ, PWM_RES);
@@ -194,6 +398,7 @@ void setup() {
 }
 
 void loop() {
+  handleUDP();
   checkTouchInput();
 
   unsigned long now = millis();
@@ -207,6 +412,15 @@ void loop() {
     tft.fillRect(430, 8, 45, 15, TFT_BLACK);
     savedShown = false;
   }
+
+#if DEBUG_SERIAL
+  static unsigned long lastDbg = 0;
+  if (now - lastDbg > 500) {
+    lastDbg = now;
+    Serial.print("ticks1=");  Serial.print(ticks1);
+    Serial.print("  pulsa2="); Serial.println(pulsaTotal2);
+  }
+#endif
 
   if (now - prevLoopTime >= SAMPLE_MS) {
     float dt = (now - prevLoopTime) / 1000.0;
@@ -222,12 +436,11 @@ void loop() {
     rpmEnc1 = 0.5 * rpmEnc1 + 0.5 * rawRPM1;
 
     float rawRPM2 = bacaRPMOptik();
-    rpmEnc2 = 0.75 * rpmEnc2 + 0.25 * rawRPM2;
+    rpmEnc2 = 0.6 * rpmEnc2 + 0.4 * rawRPM2;
 
     if (isRunning) {
       float error = setpointRPM - rpmEnc1;
 
-      // Derivative on measurement (tidak kena kick saat SP diubah) + filter
       float dRaw = -(rpmEnc1 - lastRpmPID) / dt;
       lastRpmPID = rpmEnc1;
       dFilt = 0.7 * dFilt + 0.3 * dRaw;
@@ -244,6 +457,7 @@ void loop() {
       }
 
       pwmOut = constrain(out, -255.0, 255.0);
+
       static unsigned long runawayStart = 0;
       bool salahArah = (pwmOut >= 255 && rpmEnc1 < -20) || (pwmOut <= -255 && rpmEnc1 > 20);
       if (salahArah) {
@@ -251,6 +465,7 @@ void loop() {
         if (now - runawayStart > 2000) {
           isRunning = false;
           drawRunButton();
+          sendStatus();
           runawayStart = 0;
         }
       } else {
@@ -266,6 +481,7 @@ void loop() {
     }
 
     updatePlot();
+    sendTelemetry();
 
     if (now - lastReadout >= READOUT_MS) {
       lastReadout = now;
@@ -415,7 +631,6 @@ void updateReadout() {
   tft.print((int)pwmOut); tft.print(" / 255");
 }
 
-// ===================== TOUCH =====================
 void checkTouchInput() {
   uint16_t tx = 0, ty = 0;
   static unsigned long lastTouch = 0;
@@ -427,7 +642,13 @@ void checkTouchInput() {
     // Tombol START / STOP
     if (tx >= 198 && tx <= 297 && ty >= 235 && ty <= 310) {
       isRunning = !isRunning;
+      resetPID();
+      if (!isRunning) {
+        pwmOut = 0.0f;
+        writeMotor(0);
+      }
       drawRunButton();
+      sendStatus();
       return;
     }
 
@@ -463,6 +684,7 @@ void checkTouchInput() {
         lastEditTime = millis();
         tft.fillRect(430, 8, 45, 15, TFT_BLACK);
         savedShown = false;
+        sendParams();
         return;
       }
     }
